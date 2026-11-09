@@ -36,3 +36,4 @@ keys/*.meta.json
 *.pre-*.mjs
 *.custom-backup.*
 *.foundation-sdk.*
+*.mjs.pre-*
