@@ -636,16 +636,122 @@ async function handleContractRisk(req, res) {
   });
 }
 
-async function handleTxSimulateRisk(req, res) {
-  const ok = await requirePayment(req, res);
-  if (!ok) return;
+function isEthAddress(value) {
+  return typeof value === "string" && /^0x[a-f0-9]{40}$/.test(value.trim().toLowerCase());
+}
 
-  let body = {};
+function validateTxSimulateData(data) {
+  if (data === undefined || data === null || data === "") return null;
+  if (typeof data !== "string" || !/^0x[a-f0-9]*$/i.test(data.trim())) {
+    return { error: "invalid_data", message: "data must be 0x-prefixed hex string" };
+  }
+  if (data.trim().slice(2).length % 2 !== 0) {
+    return { error: "invalid_data", message: "data must be even-length 0x-prefixed hex" };
+  }
+  return null;
+}
+
+function validateTxSimulateValue(value) {
+  if (value === undefined || value === null || value === "") return null;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || !Number.isInteger(value) || value < 0) {
+      return {
+        error: "invalid_value",
+        message: "value must be a non-negative integer wei (decimal or hex string)",
+      };
+    }
+    return null;
+  }
+  if (typeof value === "string") {
+    const s = value.trim();
+    if (/^0x[0-9a-f]+$/i.test(s) || /^\d+$/.test(s)) return null;
+  }
+  return {
+    error: "invalid_value",
+    message: "value must be a non-negative integer wei (decimal or hex string)",
+  };
+}
+
+function validateTxSimulateRiskBody(body) {
+  if (body === null || typeof body !== "object" || Array.isArray(body)) {
+    return { error: "invalid_json", message: "request body must be a JSON object" };
+  }
+
+  if (body.chain !== undefined && body.chain !== null && body.chain !== "") {
+    const chain = typeof body.chain === "string" ? body.chain.toLowerCase() : "";
+    if (chain !== "eth" && chain !== "ethereum" && chain !== "mainnet") {
+      return {
+        error: "unsupported_chain",
+        message: 'v1 supports chain="eth" only (ethereum mainnet). More chains coming in v2.',
+      };
+    }
+  }
+
+  if (!isEthAddress(body.from)) {
+    return {
+      error: body.from ? "invalid_from" : "missing_from",
+      message: body.from
+        ? "from must be 0x-prefixed 40-hex address"
+        : 'provide {"chain":"eth","from":"0x...","to":"0x...","data":"0x...","value":"0"} in request body',
+    };
+  }
+
+  const toOmitted = body.to === undefined || body.to === null || body.to === "";
+  if (!toOmitted && !isEthAddress(body.to)) {
+    return {
+      error: "invalid_to",
+      message: "to must be 0x-prefixed 40-hex address or omitted for contract creation",
+    };
+  }
+
+  const dataError = validateTxSimulateData(body.data);
+  if (dataError) return dataError;
+  if (toOmitted) {
+    const data = typeof body.data === "string" ? body.data.trim().toLowerCase() : "";
+    if (!data || data === "0x") {
+      return {
+        error: "invalid_input",
+        message: "contract-creation tx (to=null) requires non-empty data",
+      };
+    }
+  }
+
+  return validateTxSimulateValue(body.value);
+}
+
+function rejectBeforePayment(req, res, body) {
+  res.writeHead(400, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(body));
+  log({
+    method: req.method,
+    path: req.url,
+    status: 400,
+    payment_status: "unpaid",
+    extra: `prevalidation=${body.error}`,
+  });
+}
+
+async function handleTxSimulateRisk(req, res) {
+  let body;
   try {
     body = await readJsonBody(req);
-  } catch {
-    body = {};
+  } catch (err) {
+    const tooLarge = err && err.message === "body_too_large";
+    rejectBeforePayment(req, res, {
+      error: tooLarge ? "body_too_large" : "invalid_json",
+      message: tooLarge ? "request body exceeds 1 MB" : "request body must be JSON",
+    });
+    return;
   }
+
+  const invalid = validateTxSimulateRiskBody(body);
+  if (invalid) {
+    rejectBeforePayment(req, res, invalid);
+    return;
+  }
+
+  const ok = await requirePayment(req, res);
+  if (!ok) return;
 
   const receipt = res.paymentReceipt;
   const chain = typeof body.chain === 'string' ? body.chain.toLowerCase() : 'eth';
@@ -653,18 +759,6 @@ async function handleTxSimulateRisk(req, res) {
   const to = body.to;
   const data = body.data;
   const value = body.value;
-
-  if (!from) {
-    const headers = { "Content-Type": "application/json" };
-    if (receipt) headers["PAYMENT-RESPONSE"] = b64encode(receipt);
-    res.writeHead(400, headers);
-    res.end(JSON.stringify({
-      error: "missing_from",
-      message: 'provide {"chain":"eth","from":"0x...","to":"0x...","data":"0x...","value":"0"} in request body'
-    }));
-    log({ method: req.method, path: req.url, status: 400, payment_status: "settled" });
-    return;
-  }
 
   let responseBody;
   let statusCode;
